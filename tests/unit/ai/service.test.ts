@@ -115,7 +115,7 @@ describe('runAi', () => {
     const good = key('gemini', { defaultModel: 'gemini-2.5-flash-lite' });
     repoMock.listKeys.mockResolvedValue([refused, good]);
     providerMock.generate
-      .mockRejectedValueOnce(new ProviderError('quota', 429, 'You exceeded your current quota'))
+      .mockRejectedValueOnce(new ProviderError('quota', 400, 'You exceeded your current quota'))
       .mockResolvedValueOnce({ text: 'ok', inputTokens: 1, outputTokens: 1, truncated: false });
 
     const r = await runAi(USER, 'explain-content', { prompt: 'p', maxTokens: 5 });

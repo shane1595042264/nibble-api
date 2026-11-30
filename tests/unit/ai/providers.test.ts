@@ -166,6 +166,26 @@ describe('generate: failures', () => {
 
   it('classify reads status first, then the provider wording', () => {
     expect(classify(400, 'API key not valid. Please pass a valid API key.')).toBe('auth');
-    expect(classify(429, 'You exceeded your current quota')).toBe('quota');
+    expect(classify(429, 'You exceeded your current quota')).toBe('rate');
+    expect(classify(402, 'Payment required')).toBe('quota');
+    expect(classify(400, 'You exceeded your current quota, please check your plan and billing details.')).toBe('quota');
+  });
+
+  // KAN-429: Gemini's free-tier rate limit and OpenAI's empty account send the
+  // same words; only OpenAI's error code says the money ran out.
+  const QUOTA_WORDS = 'You exceeded your current quota, please check your plan and billing details.';
+  it.each([
+    ['Gemini RESOURCE_EXHAUSTED', 'gemini', { error: { code: 429, message: QUOTA_WORDS, status: 'RESOURCE_EXHAUSTED' } }, 'rate'],
+    ['an OpenAI rate limit that mentions billing', 'openai', {
+      error: { message: 'Rate limit reached for gpt-4o-mini on requests per min (RPM). Add a payment method to your billing details to increase it.', type: 'requests', code: 'rate_limit_exceeded' },
+    }, 'rate'],
+    ['OpenAI insufficient_quota', 'openai', { error: { message: QUOTA_WORDS, type: 'insufficient_quota', code: 'insufficient_quota' } }, 'quota'],
+    ['Moonshot exceeded_current_quota_error', 'openai', { error: { message: 'Your account is suspended, please check your plan and billing details', type: 'exceeded_current_quota_error' } }, 'quota'],
+    ['an insufficient balance', 'openai', { error: { message: 'Insufficient Balance' } }, 'quota'],
+  ] as const)('a 429 for %s is %s', async (_name, provider, body, kind) => {
+    stubFetch(fail(429, body));
+    const err = await generate(provider, 'k', 'm', { prompt: 'P', maxTokens: 5 }).catch((e) => e);
+    expect(err).toBeInstanceOf(ProviderError);
+    expect(err.kind).toBe(kind);
   });
 });

@@ -77,7 +77,22 @@ function providerMessage(body: unknown, fallback: string): string {
   return String(msg).replace(/\s+/g, ' ').slice(0, 300);
 }
 
-export function classify(status: number, message: string): ProviderErrorKind {
+/**
+ * The provider's machine-readable error code and type, lowercased: OpenAI's
+ * `insufficient_quota`, Gemini's `RESOURCE_EXHAUSTED`. Their wording alone
+ * can't tell a rate limit from an empty account: both say "You exceeded your
+ * current quota, please check your plan and billing details".
+ */
+function providerCode(body: unknown): string {
+  const b = body as { error?: unknown; code?: unknown; type?: unknown } | null;
+  const e = (b && typeof b.error === 'object' ? b.error : null) as { code?: unknown; type?: unknown; status?: unknown } | null;
+  return [e?.code, e?.type, e?.status, b?.code, b?.type]
+    .filter((v): v is string => typeof v === 'string')
+    .join(' ')
+    .toLowerCase();
+}
+
+export function classify(status: number, message: string, code = ''): ProviderErrorKind {
   const m = message.toLowerCase();
   if (
     status === 401 ||
@@ -90,6 +105,15 @@ export function classify(status: number, message: string): ProviderErrorKind {
     m.includes('unauthorized')
   ) {
     return 'auth';
+  }
+  // A 429 is a rate limit that clears by itself (Gemini's free tier words it
+  // as "exceeded your current quota ... billing"), unless the provider says
+  // outright that the account has no money left.
+  if (status === 429) {
+    return /insufficient_quota|exceeded_current_quota/.test(code) ||
+      ['credit balance', 'insufficient_quota', 'insufficient balance', 'arrearage', '余额'].some((w) => m.includes(w))
+      ? 'quota'
+      : 'rate';
   }
   if (
     status === 402 ||
@@ -106,7 +130,6 @@ export function classify(status: number, message: string): ProviderErrorKind {
   if (status === 404 || m.includes('no longer available') || m.includes('does not exist') || m.includes('not found') || m.includes('not supported for generatecontent')) {
     return 'model';
   }
-  if (status === 429) return 'rate';
   return 'other';
 }
 
@@ -131,7 +154,7 @@ async function call(url: string, init: RequestInit, timeoutMs: number, signal?: 
   }
   if (!res.ok) {
     const message = providerMessage(body, `HTTP ${res.status}`);
-    throw new ProviderError(classify(res.status, message), res.status, message);
+    throw new ProviderError(classify(res.status, message, providerCode(body)), res.status, message);
   }
   return body;
 }
