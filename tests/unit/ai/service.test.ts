@@ -50,6 +50,9 @@ function key(provider: string, over: Partial<KeyRow> = {}): KeyRow {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  // clearAllMocks keeps queued Once values and implementations; a test that
+  // leaves some behind must not answer for the next one.
+  providerMock.generate.mockReset();
   repoMock.getSettings.mockResolvedValue({ preferredProvider: null });
   repoMock.updateKey.mockResolvedValue(null);
 });
@@ -140,6 +143,114 @@ describe('runAi', () => {
     providerMock.generate.mockRejectedValueOnce(new ProviderError('timeout', 0, 'The provider did not answer within 90s'));
     const err = await runAi(USER, 'ocr', { prompt: 'p', maxTokens: 5 }).catch((e) => e);
     expect(err).toMatchObject({ code: 'AI_UNAVAILABLE', status: 503 });
+  });
+
+  describe('a model that has gone away', () => {
+    const ok = { text: 'ok', inputTokens: 1, outputTokens: 1, truncated: false };
+    const gone = (id: string) => new ProviderError('model', 404, `models/${id} is not found for API version v1beta`);
+
+    it('tries the next listed model on the same key and saves it as the default, without the dead one', async () => {
+      const k = key('gemini', {
+        defaultModel: 'gemini-0-retired',
+        models: ['gemini-0-retired', 'gemini-2.5-flash-lite', 'gemini-2.5-flash'],
+      });
+      repoMock.listKeys.mockResolvedValue([k]);
+      providerMock.generate.mockRejectedValueOnce(gone('gemini-0-retired')).mockResolvedValueOnce(ok);
+
+      const r = await runAi(USER, 'translate-word', { prompt: 'p', maxTokens: 5 });
+
+      expect(r.model).toBe('gemini-2.5-flash-lite');
+      expect(providerMock.generate.mock.calls.map((c) => c[2])).toEqual(['gemini-0-retired', 'gemini-2.5-flash-lite']);
+      expect(repoMock.updateKey).toHaveBeenCalledTimes(1);
+      expect(repoMock.updateKey).toHaveBeenCalledWith(
+        USER, k.id, { models: ['gemini-2.5-flash-lite', 'gemini-2.5-flash'], defaultModel: 'gemini-2.5-flash-lite' }, k.keySealed,
+      );
+      expect(repoMock.recordUsage).toHaveBeenCalledWith(expect.objectContaining({ model: 'gemini-2.5-flash-lite' }));
+    });
+
+    it("a dead pick falls back to the key's default first and is cleared; the default stays", async () => {
+      const k = key('openai', {
+        defaultModel: 'gpt-4.1-nano',
+        preferredModel: 'gpt-0-retired',
+        models: ['gpt-4o-mini', 'gpt-4.1-nano', 'gpt-0-retired'],
+      });
+      repoMock.listKeys.mockResolvedValue([k]);
+      providerMock.generate.mockRejectedValueOnce(gone('gpt-0-retired')).mockResolvedValueOnce(ok);
+
+      const r = await runAi(USER, 'explain-content', { prompt: 'p', maxTokens: 5 });
+
+      expect(r.model).toBe('gpt-4.1-nano');
+      expect(repoMock.updateKey).toHaveBeenCalledWith(
+        USER, k.id, { models: ['gpt-4o-mini', 'gpt-4.1-nano'], preferredModel: null }, k.keySealed,
+      );
+    });
+
+    it('when no listed model answers, marks the key failing and says to check it in Settings', async () => {
+      const k = key('gemini', { defaultModel: 'gemini-0-a', models: ['gemini-0-a', 'gemini-0-b'] });
+      repoMock.listKeys.mockResolvedValue([k]);
+      providerMock.generate.mockImplementation(async (_p: string, _k: string, m: string) => { throw gone(m); });
+
+      const err = await runAi(USER, 'translate-word', { prompt: 'p', maxTokens: 5 }).catch((e) => e);
+
+      expect(providerMock.generate).toHaveBeenCalledTimes(2);
+      expect(err).toMatchObject({ code: 'AI_KEY_REQUIRED', status: 409 });
+      expect(err.message).toBe("Your Google Gemini key stopped working (None of this key's models are available any more). Check it in Settings > AI.");
+      expect(repoMock.updateKey).toHaveBeenCalledWith(
+        USER, k.id, { models: [], status: 'failing', lastError: "None of this key's models are available any more" }, k.keySealed,
+      );
+    });
+
+    it('a key with no model left hands over to the next key', async () => {
+      const dead = key('openai', { defaultModel: 'gpt-0-retired', models: ['gpt-0-retired'] });
+      const good = key('gemini', { defaultModel: 'gemini-2.5-flash-lite' });
+      repoMock.listKeys.mockResolvedValue([dead, good]);
+      providerMock.generate.mockRejectedValueOnce(gone('gpt-0-retired')).mockResolvedValueOnce(ok);
+      const r = await runAi(USER, 'translate-word', { prompt: 'p', maxTokens: 5 });
+      expect(r.provider).toBe('gemini');
+      expect(repoMock.updateKey).toHaveBeenCalledWith(USER, dead.id, expect.objectContaining({ status: 'failing' }), dead.keySealed);
+    });
+
+    it('stops after MAX_PROBES models, keeps the key ok and points its default at the next untried one', async () => {
+      const models = ['gemini-0-a', 'gemini-0-b', 'gemini-0-c', 'gemini-0-d', 'gemini-2.5-flash'];
+      const k = key('gemini', { defaultModel: 'gemini-0-a', models });
+      repoMock.listKeys.mockResolvedValue([k]);
+      providerMock.generate.mockImplementation(async (_p: string, _k: string, m: string) => { throw gone(m); });
+
+      const err = await runAi(USER, 'translate-word', { prompt: 'p', maxTokens: 5 }).catch((e) => e);
+
+      expect(providerMock.generate).toHaveBeenCalledTimes(4);
+      expect(err).toMatchObject({ code: 'AI_ERROR', status: 502 });
+      expect(repoMock.updateKey).toHaveBeenCalledWith(
+        USER, k.id, { models: ['gemini-2.5-flash'], defaultModel: 'gemini-2.5-flash' }, k.keySealed,
+      );
+    });
+
+    it('an image request only falls back to models that can read images', async () => {
+      const k = key('openai', { defaultModel: 'gpt-4.1-nano', models: ['gpt-4.1-nano', 'o3-mini', 'gpt-4o'] });
+      repoMock.listKeys.mockResolvedValue([k]);
+      providerMock.generate.mockRejectedValueOnce(gone('gpt-4.1-nano')).mockResolvedValueOnce(ok);
+
+      const r = await runAi(USER, 'ocr', { prompt: 'p', images: [IMG], maxTokens: 5 });
+
+      expect(providerMock.generate.mock.calls.map((c) => c[2])).toEqual(['gpt-4.1-nano', 'gpt-4o']);
+      expect(r.model).toBe('gpt-4o');
+    });
+
+    it('a rate limit on the fallback is still reported straight away, and the dead model is still retired', async () => {
+      const k = key('gemini', { defaultModel: 'gemini-0-retired', models: ['gemini-0-retired', 'gemini-2.5-flash-lite'] });
+      repoMock.listKeys.mockResolvedValue([k, key('openai')]);
+      providerMock.generate
+        .mockRejectedValueOnce(gone('gemini-0-retired'))
+        .mockRejectedValueOnce(new ProviderError('rate', 429, 'slow down'));
+
+      const err = await runAi(USER, 'translate-word', { prompt: 'p', maxTokens: 5 }).catch((e) => e);
+
+      expect(err).toMatchObject({ code: 'AI_RATE_LIMITED', status: 429 });
+      expect(providerMock.generate).toHaveBeenCalledTimes(2);
+      expect(repoMock.updateKey).toHaveBeenCalledWith(
+        USER, k.id, { models: ['gemini-2.5-flash-lite'], defaultModel: 'gemini-2.5-flash-lite' }, k.keySealed,
+      );
+    });
   });
 
   it('a stored key that no longer decrypts is marked failing and the reader is asked to add it again', async () => {

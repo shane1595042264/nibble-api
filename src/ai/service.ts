@@ -268,13 +268,49 @@ function providerAppError(provider: AiProvider, err: ProviderError): AppError {
   }
 }
 
+const NO_MODELS_LEFT = "None of this key's models are available any more";
+
+/**
+ * The model to try next on a key after `dead` went away: the key's default
+ * (the cheapest that passed the key check) unless it is one of them, then the
+ * rest of its list in stored order, cheapest first. Image requests skip models
+ * that can't read images.
+ */
+function nextModel(row: repo.KeyRow, provider: AiProvider, dead: string[], needsImages: boolean): string | undefined {
+  return [row.defaultModel, ...repo.modelsOf(row)].find(
+    (m) => !dead.includes(m) && (!needsImages || supportsImages(provider, m)),
+  );
+}
+
+/**
+ * Save what a call learned about models that have gone away, so the next call
+ * doesn't pay for the same 404: drop them from the key's list, move its default
+ * to the model that answered (else the next listed one), and clear the reader's
+ * pick if it was one of them. A key with no model left is marked failing, which
+ * Settings shows as "Not working". Returns true when it was.
+ */
+async function retireModels(userId: string, row: repo.KeyRow, dead: string[], answered: string | null): Promise<boolean> {
+  const models = repo.modelsOf(row).filter((m) => !dead.includes(m));
+  if (models.length === 0 && !answered) {
+    await repo.updateKey(userId, row.id, { models, status: 'failing', lastError: NO_MODELS_LEFT }, row.keySealed);
+    return true;
+  }
+  const patch: Parameters<typeof repo.updateKey>[2] = { models };
+  if (dead.includes(row.defaultModel)) patch.defaultModel = answered ?? models[0];
+  if (row.preferredModel && dead.includes(row.preferredModel)) patch.preferredModel = null;
+  await repo.updateKey(userId, row.id, patch, row.keySealed);
+  return false;
+}
+
 /**
  * Run one model call for `userId` on their own key, record what it cost, and
  * return the answer. Keys are tried in candidatesFor order: a key the provider
- * refuses (auth or quota) is marked failing and the next one is tried, and so
- * is a model that has gone away; a rate limit, a timeout or any other upstream
- * failure is reported straight away. A client disconnect rethrows the
- * AbortError untouched, so routes can answer 499.
+ * refuses (auth or quota) is marked failing and the next one is tried. A model
+ * that has gone away (retired or renamed) is retired from its key and the
+ * key's next listed model is tried, up to MAX_PROBES per key; a key left with
+ * no model is marked failing and the next key is tried. A rate limit, a timeout
+ * or any other upstream failure is reported straight away. A client disconnect
+ * rethrows the AbortError untouched, so routes can answer 499.
  */
 export async function runAi(userId: string, feature: AiFeature, input: RunInput): Promise<RunResult> {
   const needsImages = (input.images?.length ?? 0) > 0;
@@ -283,7 +319,7 @@ export async function runAi(userId: string, feature: AiFeature, input: RunInput)
   if (candidates.length === 0) throw noKeyError(keys, needsImages);
 
   let lastError: AppError | null = null;
-  for (const { row, provider, model } of candidates) {
+  nextKey: for (const { row, provider, model: picked } of candidates) {
     let key: string;
     try {
       key = openKey(row.keySealed);
@@ -292,8 +328,29 @@ export async function runAi(userId: string, feature: AiFeature, input: RunInput)
       lastError = new AppError('AI_KEY_REQUIRED', 'Your saved AI key could not be read. Add it again in Settings > AI.', 409);
       continue;
     }
-    try {
-      const r = await generate(provider, key, model, input, { baseUrl: row.baseUrl });
+    const dead: string[] = [];
+    for (let model: string | undefined = picked; model; ) {
+      let r: Awaited<ReturnType<typeof generate>>;
+      try {
+        r = await generate(provider, key, model, input, { baseUrl: row.baseUrl });
+      } catch (err) {
+        if (err instanceof ProviderError && err.kind === 'model') {
+          dead.push(model);
+          lastError = providerAppError(provider, err);
+          model = dead.length < MAX_PROBES ? nextModel(row, provider, dead, needsImages) : undefined;
+          continue;
+        }
+        if (dead.length > 0) await retireModels(userId, row, dead, null);
+        if (!(err instanceof ProviderError)) throw err;
+        lastError = providerAppError(provider, err);
+        if (err.kind === 'auth' || err.kind === 'quota') {
+          // Only the key that was refused: a key pasted in meanwhile keeps its "ok".
+          await repo.updateKey(userId, row.id, { status: 'failing', lastError: err.message }, row.keySealed);
+          continue nextKey;
+        }
+        throw lastError;
+      }
+      if (dead.length > 0) await retireModels(userId, row, dead, model);
       const cost = costMicroUsd(provider, model, r.inputTokens, r.outputTokens);
       await repo.recordUsage({
         userId,
@@ -313,16 +370,10 @@ export async function runAi(userId: string, feature: AiFeature, input: RunInput)
         costMicroUsd: cost,
         truncated: r.truncated,
       };
-    } catch (err) {
-      if (!(err instanceof ProviderError)) throw err;
-      lastError = providerAppError(provider, err);
-      if (err.kind === 'auth' || err.kind === 'quota') {
-        // Only the key that was refused: a key pasted in meanwhile keeps its "ok".
-        await repo.updateKey(userId, row.id, { status: 'failing', lastError: err.message }, row.keySealed);
-        continue;
-      }
-      if (err.kind === 'model') continue;
-      throw lastError;
+    }
+    if (await retireModels(userId, row, dead, null)) {
+      const label = PROVIDER_LABEL[provider];
+      lastError = new AppError('AI_KEY_REQUIRED', `Your ${label} key stopped working (${NO_MODELS_LEFT}). Check it in Settings > AI.`, 409);
     }
   }
   throw lastError ?? noKeyError(keys, needsImages);
