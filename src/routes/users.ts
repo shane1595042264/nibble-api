@@ -172,10 +172,17 @@ userRoutes.post('/me/password', async (c) => {
 // ─── POST /me/avatar ─────────────────────────────────────────────
 userRoutes.post('/me/avatar', async (c) => {
   const user = c.get('user');
-  const formData = await c.req.formData();
-  const file = formData.get('file') as File | null;
+  // formData() throws a TypeError for a body that isn't multipart/form-data
+  // (or urlencoded), which the error handler would log as a 500 (KAN-431).
+  let formData: FormData;
+  try {
+    formData = await c.req.formData();
+  } catch {
+    throw new AppError('VALIDATION_ERROR', 'Expected a multipart/form-data upload', 400);
+  }
+  const file = formData.get('file');
 
-  if (!file) {
+  if (!file || typeof file === 'string') {
     throw new AppError('VALIDATION_ERROR', 'No file provided', 400);
   }
 

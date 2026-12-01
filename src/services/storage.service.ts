@@ -2,6 +2,7 @@ import { S3Client, PutObjectCommand, GetObjectCommand, DeleteObjectCommand } fro
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import sharp from 'sharp';
 import { config } from '../lib/config.js';
+import { AppError } from '../lib/errors.js';
 
 const s3 = new S3Client({
   region: 'auto',
@@ -89,10 +90,24 @@ export const storageService = {
   },
 
   async uploadAvatar(userId: string, buffer: Buffer, _contentType: string): Promise<string> {
-    const resized = await sharp(buffer)
-      .resize(256, 256, { fit: 'cover' })
-      .webp({ quality: 80 })
-      .toBuffer();
+    // The route only checks the type the browser claims, which comes from the
+    // file extension. Bytes sharp can't decode (a cut-off download, a HEIC
+    // renamed .jpg) are the client's file, not a server fault: answer 400 so
+    // the settings form can say so instead of looping on "try again" (KAN-431).
+    // Only the decode is caught; a PutObject failure below is still a 500.
+    let resized: Buffer;
+    try {
+      resized = await sharp(buffer)
+        .resize(256, 256, { fit: 'cover' })
+        .webp({ quality: 80 })
+        .toBuffer();
+    } catch {
+      throw new AppError(
+        'VALIDATION_ERROR',
+        'Could not read this image. Please choose a valid JPEG, PNG, or WebP file.',
+        400,
+      );
+    }
 
     const r2Key = `avatars/${userId}.webp`;
     await s3.send(new PutObjectCommand({
