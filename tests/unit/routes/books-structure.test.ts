@@ -265,4 +265,64 @@ describe('PUT /books/:id/structure', () => {
       expect(res.status).toBe(400);
     });
   });
+
+  // Every section gets a new id, so the book's Continue Reading pointer has to follow
+  // its section to the new row or it points at a tombstone (KAN-435).
+  describe('last-accessed section', () => {
+    const readingB = () => bookService.getBook.mockResolvedValue({
+      id: BOOK_ID, catalogId: 'cat', updatedAt: new Date(),
+      lastAccessedSectionId: 'b', lastAccessedScrollProgress: 0.6, lastAccessedWordIndex: 42,
+    });
+    const newIdOf = async (res: Response, startPage: number) => {
+      const body = await res.json() as { sections: Array<{ id: string; startPage: number }> };
+      return body.sections.find((s) => s.startPage === startPage)?.id;
+    };
+
+    it('follows a kept range to its new row and keeps scroll and word', async () => {
+      readingB();
+      const res = await putStructure([
+        {
+          title: 'One', startPage: 1, endPage: 10,
+          sections: [{ title: '1a', startPage: 1, endPage: 5 }, { title: '1b', startPage: 6, endPage: 10 }],
+        },
+        { title: 'Two', startPage: 11, endPage: 20 },
+        { title: 'Three', startPage: 21, endPage: 30 },
+      ]);
+      const newB = await newIdOf(res, 11);
+      const update = { lastAccessedSectionId: newB, lastAccessedScrollProgress: 0.6, lastAccessedWordIndex: 42 };
+      expect(bookRepo.update).toHaveBeenCalledWith(BOOK_ID, { structureSource: 'manual', ...update });
+    });
+
+    it('moves to the new section holding the old start page when the range is split', async () => {
+      readingB();
+      const res = await putStructure([
+        { title: 'One', startPage: 1, endPage: 10 },
+        {
+          title: 'Two', startPage: 11, endPage: 20,
+          sections: [{ title: '2a', startPage: 11, endPage: 15 }, { title: '2b', startPage: 16, endPage: 20 }],
+        },
+        { title: 'Three', startPage: 21, endPage: 30 },
+      ]);
+      const body = await res.clone().json() as Record<string, unknown>;
+      const update = { lastAccessedSectionId: await newIdOf(res, 11), lastAccessedScrollProgress: 0, lastAccessedWordIndex: 0 };
+      expect(bookRepo.update).toHaveBeenCalledWith(BOOK_ID, { structureSource: 'manual', ...update });
+      expect(body).toMatchObject(update);
+    });
+
+    it('lands on a merged chapter that swallowed the old section', async () => {
+      readingB();
+      const res = await putStructure([
+        { title: 'One', startPage: 1, endPage: 10 },
+        { title: 'Rest', startPage: 11, endPage: 30 },
+      ]);
+      expect(bookRepo.update).toHaveBeenCalledWith(BOOK_ID, expect.objectContaining({
+        lastAccessedSectionId: await newIdOf(res, 11), lastAccessedWordIndex: 0,
+      }));
+    });
+
+    it('leaves the pointer alone when the book has none', async () => {
+      await putStructure([{ title: 'All', startPage: 1, endPage: 30 }]);
+      expect(bookRepo.update).toHaveBeenCalledWith(BOOK_ID, { structureSource: 'manual' });
+    });
+  });
 });

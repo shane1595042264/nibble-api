@@ -120,7 +120,7 @@ export const bookRepository = {
       lastReadAt: Date;
       lastAccessedSectionId: string;
       lastAccessedScrollProgress: number;
-      lastAccessedWordIndex: number;
+      lastAccessedWordIndex: number | null;
     }>,
   ) {
     const [updated] = await db

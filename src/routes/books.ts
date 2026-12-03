@@ -299,6 +299,34 @@ export function findNewChapterOverlap(
   return null;
 }
 
+type PagedRow = { id: string; startPage: number | null; endPage: number | null };
+
+/** Where the book's last-accessed position lands after a structure save. Undefined = leave it. */
+export function pickLastAccessed(
+  oldSection: PagedRow | undefined,
+  newSections: PagedRow[],
+  claimedOldIds: Array<string | null>,
+  book: { lastAccessedScrollProgress: number | null; lastAccessedWordIndex: number | null },
+) {
+  if (!oldSection || newSections.length === 0) return undefined;
+  const claimed = claimedOldIds.indexOf(oldSection.id);
+  if (claimed >= 0) {
+    return {
+      lastAccessedSectionId: newSections[claimed].id,
+      lastAccessedScrollProgress: book.lastAccessedScrollProgress ?? 0,
+      lastAccessedWordIndex: book.lastAccessedWordIndex,
+    };
+  }
+  const page = oldSection.startPage;
+  const target = (page == null ? undefined
+    : newSections.find((s) => s.startPage != null && s.endPage != null && s.startPage <= page && page <= s.endPage)
+      ?? newSections.find((s) => s.startPage != null && s.startPage > page))
+    ?? newSections[newSections.length - 1];
+  // The old scroll and word index described a different range. 0, not null: sync pulls
+  // treat a null word index as "keep the local one".
+  return { lastAccessedSectionId: target.id, lastAccessedScrollProgress: 0, lastAccessedWordIndex: 0 };
+}
+
 const suggestStructureSchema = z.object({
   tocPages: z.array(z.number().int().positive()).min(1).max(20),
 });
@@ -368,7 +396,7 @@ bookRoutes.put('/:id/structure', async (c) => {
   // Save old sections for progress preservation
   const oldSections = await sectionRepository.findByBookId(book.id);
 
-  const { newChapters, newSections } = await db.transaction(async (tx) => {
+  const { newChapters, newSections, claimedOldIds } = await db.transaction(async (tx) => {
     // Soft-delete existing structure so sync ships deletedAt tombstones to other devices
     // and they don't resurrect the old layout on their next push (KAN-229).
     await sectionRepository.softDeleteByBookId(book.id, tx);
@@ -402,6 +430,7 @@ bookRoutes.put('/:id/structure', async (c) => {
 
     // Build all section rows with progress preservation, then bulk insert in one round-trip.
     const sectionRows: Array<typeof sections.$inferInsert> = [];
+    const claimedOldIds: Array<string | null> = [];
     let sectionOrder = 0;
     for (let ci = 0; ci < parsed.data.chapters.length; ci++) {
       const ch = parsed.data.chapters[ci];
@@ -453,6 +482,7 @@ bookRoutes.put('/:id/structure', async (c) => {
           scrollProgress: match?.scrollProgress ?? 0,
           lastPageViewed: match?.lastPageViewed ?? null,
         });
+        claimedOldIds.push(match?.id ?? null);
       }
     }
 
@@ -460,18 +490,30 @@ bookRoutes.put('/:id/structure', async (c) => {
       ? []
       : await tx.insert(sections).values(sectionRows).returning();
 
-    return { newChapters: insertedChapters, newSections: insertedSections };
+    return { newChapters: insertedChapters, newSections: insertedSections, claimedOldIds };
   });
+
+  // Every section got a new id, so books.last_accessed_section_id would point at a
+  // tombstone and Continue Reading would lose its place (KAN-435). Follow the old row
+  // to the new row that claimed it by exact range, keeping scroll and word position.
+  // Otherwise land on the new section holding the old start page, from its top.
+  const lastAccess = pickLastAccessed(
+    oldSections.find((s) => s.id === book.lastAccessedSectionId),
+    newSections,
+    claimedOldIds,
+    book,
+  );
 
   // Update book structure source. This UPDATE re-stamps books.updatedAt via $onUpdate,
   // so the token the client just spent is already dead — return the new one so the next
   // save (and the optimistic-lock check above) can succeed without waiting for a sync.
-  const updatedBook = await bookRepository.update(book.id, { structureSource: 'manual' });
+  const updatedBook = await bookRepository.update(book.id, { structureSource: 'manual', ...lastAccess });
 
   return c.json({
     chapters: newChapters,
     sections: newSections,
     updatedAt: (updatedBook?.updatedAt ?? book.updatedAt).toISOString(),
+    ...(lastAccess ?? {}),
   });
 });
 
