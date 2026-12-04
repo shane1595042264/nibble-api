@@ -79,9 +79,18 @@ export const updateBookSchema = z.object({
 
 // POST /upload — upload a PDF or EPUB
 bookRoutes.post('/upload', async (c) => {
-  const formData = await c.req.formData();
-  const file = formData.get('file') as File;
-  if (!file) return c.json({ error: 'No file provided' }, 400);
+  // formData() throws a TypeError for a body that isn't multipart/form-data
+  // (or urlencoded), which the error handler would log as a 500 (KAN-438).
+  let formData: FormData;
+  try {
+    formData = await c.req.formData();
+  } catch {
+    throw new AppError('VALIDATION_ERROR', 'Expected a multipart/form-data upload', 400);
+  }
+  const file = formData.get('file');
+  if (!file || typeof file === 'string') {
+    throw new AppError('VALIDATION_ERROR', 'No file provided', 400);
+  }
 
   // uploadBodyLimit (index.ts) already capped the request body; this checks the
   // file part itself, which the multipart overhead allowance could let run over.

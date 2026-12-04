@@ -134,3 +134,47 @@ describe('POST /books/upload EPUB title/author (KAN-437)', () => {
     expect(sent()).toEqual({ title: 'paper', author: undefined, format: 'pdf', titleFromFile: false });
   });
 });
+
+// formData() threw on a body that isn't multipart and a text "file" field reached
+// file.arrayBuffer(), so all three answered an opaque 500 (KAN-438).
+describe('POST /books/upload malformed bodies (KAN-438)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  function post(init: RequestInit) {
+    const app = new Hono();
+    app.onError(errorHandler);
+    app.use('/books/*', async (c, next) => {
+      c.set('user', { id: USER_ID });
+      await next();
+    });
+    app.route('/books', bookRoutes);
+    return app.request('/books/upload', { method: 'POST', ...init });
+  }
+
+  it('answers 400 for a body that is not multipart', async () => {
+    const res = await post({ headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ file: 'x' }) });
+    expect(res.status).toBe(400);
+    expect((await res.json()).error).toEqual({
+      code: 'VALIDATION_ERROR',
+      message: 'Expected a multipart/form-data upload',
+      status: 400,
+    });
+  });
+
+  it('answers 400 for an empty body', async () => {
+    const res = await post({});
+    expect(res.status).toBe(400);
+    expect((await res.json()).error.message).toBe('Expected a multipart/form-data upload');
+  });
+
+  it('treats a text "file" field as no file', async () => {
+    const form = new FormData();
+    form.append('file', 'not a file');
+    const res = await post({ body: form });
+    expect(res.status).toBe(400);
+    expect((await res.json()).error.message).toBe('No file provided');
+    expect(bookService.handleUpload).not.toHaveBeenCalled();
+  });
+});
