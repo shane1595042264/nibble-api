@@ -7,6 +7,7 @@ const bookRepo = vi.hoisted(() => ({
   findCatalogById: vi.fn(),
   create: vi.fn(),
   findCatalogByHash: vi.fn(),
+  createCatalog: vi.fn(),
   updateCatalog: vi.fn(),
   hasOtherLiveHolder: vi.fn(),
   touchCatalog: vi.fn(),
@@ -57,6 +58,10 @@ const db = vi.hoisted(() => ({
   delete: vi.fn(),
 }));
 vi.mock('../../../src/db/index.js', () => ({ db }));
+
+// A brand-new catalog row asks Google Books for metadata first (KAN-437).
+const metadataSvc = vi.hoisted(() => ({ lookupGoogleBooks: vi.fn() }));
+vi.mock('../../../src/services/metadata.service.js', () => ({ metadataService: metadataSvc }));
 
 const { bookService } = await import('../../../src/services/book.service.js');
 
@@ -611,5 +616,38 @@ describe('handleUpload records the processing mode on the job (KAN-396)', () => 
 
     await bookService.handleUpload(USER_ID, FILE_HASH, Buffer.from('x'), 10, 'T', undefined, 'toc-only');
     expect(processingLogRepo.recordMode).not.toHaveBeenCalled();
+  });
+});
+
+describe('handleUpload names a new catalog row after the EPUB, not a Google guess (KAN-437)', () => {
+  const FILE_HASH = 'hash-epub';
+  const GOOGLE = { title: 'Dune Messiah', author: 'Frank Herbert', description: 'From Google', isbn: '123' };
+
+  beforeEach(() => {
+    bookRepo.findCatalogByHash.mockReset().mockResolvedValue(null);
+    bookRepo.createCatalog.mockReset().mockImplementation(async (v: object) => ({ id: 'cat-epub', ...v }));
+    bookRepo.findByUserIdAndCatalogId.mockReset().mockResolvedValue({ id: 'book-epub', processingStatus: 'complete' });
+    metadataSvc.lookupGoogleBooks.mockReset().mockResolvedValue(GOOGLE);
+    db.select.mockReset().mockReturnValue({
+      from: () => ({ where: () => ({ limit: () => Promise.resolve([{ id: 'file-epub' }]) }) }),
+    });
+    (db as any).transaction = vi.fn(async (cb: (tx: any) => unknown) => cb({}));
+  });
+
+  const created = () => bookRepo.createCatalog.mock.calls[0][0];
+
+  it("keeps the title and author read from the EPUB and still takes Google's other fields", async () => {
+    await bookService.handleUpload(USER_ID, FILE_HASH, Buffer.from('x'), 0, 'Dune', 'F. Herbert', 'full', 'epub', true);
+    expect(created()).toMatchObject({ title: 'Dune', author: 'F. Herbert', description: 'From Google', isbn: '123', format: 'epub' });
+  });
+
+  it("falls back to Google's author when the EPUB had none", async () => {
+    await bookService.handleUpload(USER_ID, FILE_HASH, Buffer.from('x'), 0, 'Dune', undefined, 'full', 'epub', true);
+    expect(created()).toMatchObject({ title: 'Dune', author: 'Frank Herbert' });
+  });
+
+  it('still prefers Google for a title that only came from the file name', async () => {
+    await bookService.handleUpload(USER_ID, FILE_HASH, Buffer.from('x'), 0, 'dune-ebook-v2', undefined, 'full', 'epub');
+    expect(created()).toMatchObject({ title: 'Dune Messiah', author: 'Frank Herbert' });
   });
 });

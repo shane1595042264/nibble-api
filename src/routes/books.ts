@@ -125,10 +125,26 @@ bookRoutes.post('/upload', async (c) => {
     return c.json({ error: `Validation error: ${uploadFields.error.issues.map(i => i.message).join(', ')}` }, 400);
   }
 
-  const { title, author, totalPages, mode } = uploadFields.data;
+  let { title, author } = uploadFields.data;
+  const { totalPages, mode } = uploadFields.data;
+
+  // An EPUB names itself. The client only knows the file name, so unless it sent
+  // a title of its own, the book's dc:title/dc:creator name the catalog row
+  // instead of a stem like "OceanofPDF.com_Dune_-_v2" (KAN-437).
+  let titleFromFile = false;
+  if (format === 'epub') {
+    const { readEpubMetadata } = await import('../services/epub.service.js');
+    const meta = readEpubMetadata(buffer);
+    const sentTitle = ((formData.get('title') as string) || '').trim();
+    if (meta.title && (!sentTitle || sentTitle === defaultTitle.trim())) {
+      title = clampUploadField(meta.title, BOOK_CUSTOM_TITLE_MAX);
+      titleFromFile = true;
+    }
+    if (!author && meta.author) author = clampUploadField(meta.author, BOOK_AUTHOR_MAX);
+  }
 
   const user = c.get('user');
-  const result = await bookService.handleUpload(user.id, fileHash, buffer, totalPages, title, author, mode, format);
+  const result = await bookService.handleUpload(user.id, fileHash, buffer, totalPages, title, author, mode, format, titleFromFile);
   return c.json({ ...result, jobId: result.jobId });
 });
 

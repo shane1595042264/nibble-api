@@ -56,7 +56,8 @@ interface ManifestItem {
 }
 
 interface OpfData {
-  title: string;
+  /** dc:title, or null when the OPF doesn't carry a usable one */
+  title: string | null;
   author: string | null;
   coverId: string | null;
   manifest: Map<string, ManifestItem>;
@@ -157,8 +158,8 @@ function parseOpf(xml: string): OpfData {
   }
 
   return {
-    title: (title ?? 'Untitled').trim(),
-    author: author ? author.trim() : null,
+    title: typeof title === 'string' && title.trim() ? title.trim() : null,
+    author: typeof author === 'string' && author.trim() ? author.trim() : null,
     coverId,
     manifest,
     spine,
@@ -428,6 +429,28 @@ export function extractTextFromXhtml(xhtml: string): { title: string | null; pla
   return { title: docTitle, plainText: body };
 }
 
+function readOpf(zip: AdmZip): { opfPath: string; opf: OpfData } {
+  const opfPath = findOpfPath(zip);
+  const opfEntry = zip.getEntry(opfPath);
+  if (!opfEntry) throw new Error(`EPUB OPF not found at ${opfPath}`);
+  return { opfPath, opf: parseOpf(opfEntry.getData().toString('utf-8')) };
+}
+
+/**
+ * Read just the book's own dc:title / dc:creator — container.xml and the OPF,
+ * no chapter parsing — so the upload can name the catalog row after the book
+ * rather than after its file (KAN-437). Never throws: a field the EPUB lacks,
+ * or a file that doesn't parse, comes back null and the caller keeps its default.
+ */
+export function readEpubMetadata(buffer: Buffer): { title: string | null; author: string | null } {
+  try {
+    const { opf } = readOpf(new AdmZip(buffer));
+    return { title: opf.title, author: opf.author };
+  } catch {
+    return { title: null, author: null };
+  }
+}
+
 /**
  * Parse an EPUB buffer into a structured book.
  * Throws on fatal errors (missing container.xml / OPF). Individual chapter
@@ -435,10 +458,8 @@ export function extractTextFromXhtml(xhtml: string): { title: string | null; pla
  */
 export function parseEpub(buffer: Buffer): EpubBook {
   const zip = new AdmZip(buffer);
-  const opfPath = findOpfPath(zip);
-  const opfEntry = zip.getEntry(opfPath);
-  if (!opfEntry) throw new Error(`EPUB OPF not found at ${opfPath}`);
-  const opf = parseOpf(opfEntry.getData().toString('utf-8'));
+  const { opfPath, opf: parsedOpf } = readOpf(zip);
+  const opf = { ...parsedOpf, title: parsedOpf.title ?? 'Untitled' };
 
   // Paths inside the OPF are relative to the OPF's own directory.
   const opfDir = path.posix.dirname(opfPath);

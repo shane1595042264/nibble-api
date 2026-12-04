@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { Hono } from 'hono';
+import AdmZip from 'adm-zip';
 
 // POST /books/upload capped the file-metadata title/author at 255 and 400ed the
 // whole upload past it, so a PDF with a long embedded author list could never be
@@ -14,7 +15,7 @@ const { errorHandler } = await import('../../../src/middleware/error-handler.js'
 const USER_ID = '11111111-1111-4111-8111-111111111111';
 const PDF = new TextEncoder().encode('%PDF-1.4 test %%EOF');
 
-function upload(fields: Record<string, string>) {
+function upload(fields: Record<string, string>, file = new File([PDF], 'paper.pdf', { type: 'application/pdf' })) {
   const app = new Hono();
   app.onError(errorHandler);
   app.use('/books/*', async (c, next) => {
@@ -23,7 +24,7 @@ function upload(fields: Record<string, string>) {
   });
   app.route('/books', bookRoutes);
   const form = new FormData();
-  form.append('file', new File([PDF], 'paper.pdf', { type: 'application/pdf' }));
+  form.append('file', file);
   for (const [k, v] of Object.entries(fields)) form.append(k, v);
   return app.request('/books/upload', { method: 'POST', body: form });
 }
@@ -69,5 +70,67 @@ describe('POST /books/upload title/author bounds', () => {
     const res = await upload({ title: 'Short', mode: 'bogus' });
     expect(res.status).toBe(400);
     expect(bookService.handleUpload).not.toHaveBeenCalled();
+  });
+});
+
+// The client only knows an EPUB's file name, so the upload reads the book's own
+// dc:title/dc:creator rather than naming the catalog row after the file (KAN-437).
+function epub(metadata: string, name = 'OceanofPDF.com_junk_name-v2.epub'): File {
+  const zip = new AdmZip();
+  zip.addFile('mimetype', Buffer.from('application/epub+zip'));
+  zip.addFile('META-INF/container.xml', Buffer.from(
+    '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">' +
+    '<rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>',
+  ));
+  zip.addFile('content.opf', Buffer.from(
+    '<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="2.0">' +
+    `<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">${metadata}</metadata><manifest/><spine/></package>`,
+  ));
+  return new File([new Uint8Array(zip.toBuffer())], name, { type: 'application/epub+zip' });
+}
+
+describe('POST /books/upload EPUB title/author (KAN-437)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    bookService.handleUpload.mockResolvedValue({ remoteId: 'b', catalogId: 'c', jobId: null });
+  });
+
+  const sent = () => {
+    const call = bookService.handleUpload.mock.calls[0];
+    return { title: call[4], author: call[5], format: call[7], titleFromFile: call[8] };
+  };
+
+  it('names the book after its dc:title when the client sent the file-name stem', async () => {
+    const res = await upload(
+      { title: 'OceanofPDF.com_junk_name-v2' },
+      epub('<dc:title>Real Title</dc:title><dc:creator>Ann Author</dc:creator>'),
+    );
+    expect(res.status).toBe(200);
+    expect(sent()).toEqual({ title: 'Real Title', author: 'Ann Author', format: 'epub', titleFromFile: true });
+  });
+
+  it('uses dc:title when no title was sent at all, and keeps an all-digit one (KAN-400)', async () => {
+    await upload({}, epub('<dc:title>1984</dc:title>'));
+    expect(sent()).toEqual({ title: '1984', author: undefined, format: 'epub', titleFromFile: true });
+  });
+
+  it('keeps the file-name stem when the EPUB has no dc:title', async () => {
+    await upload({ title: 'OceanofPDF.com_junk_name-v2' }, epub('<dc:language>en</dc:language>'));
+    expect(sent()).toEqual({ title: 'OceanofPDF.com_junk_name-v2', author: undefined, format: 'epub', titleFromFile: false });
+  });
+
+  it('lets a title and author the client chose win', async () => {
+    await upload({ title: 'My Own Name', author: 'Me' }, epub('<dc:title>Real Title</dc:title><dc:creator>Ann</dc:creator>'));
+    expect(sent()).toEqual({ title: 'My Own Name', author: 'Me', format: 'epub', titleFromFile: false });
+  });
+
+  it('clamps an over-long dc:title like the form field', async () => {
+    await upload({}, epub(`<dc:title>${'t'.repeat(900)}</dc:title>`));
+    expect(sent().title).toHaveLength(BOOK_CUSTOM_TITLE_MAX);
+  });
+
+  it('leaves PDF uploads alone', async () => {
+    await upload({ title: 'paper' });
+    expect(sent()).toEqual({ title: 'paper', author: undefined, format: 'pdf', titleFromFile: false });
   });
 });

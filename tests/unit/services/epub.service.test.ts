@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import AdmZip from 'adm-zip';
-import { parseEpub, extractTextFromXhtml } from '../../../src/services/epub.service.js';
+import { parseEpub, extractTextFromXhtml, readEpubMetadata } from '../../../src/services/epub.service.js';
 
 // ─── KAN-309 ─────────────────────────────────────────────────────────────────
 // The TOC is the highest-priority source of chapter titles, but two defects
@@ -350,5 +350,38 @@ describe('extractTextFromXhtml — fallback titles are entity-decoded (KAN-373)'
       { href: 'Text/chap01.xhtml', path: 'Text/chap01.xhtml', tocTitle: null, heading: 'My&nbsp;Great Book' },
     ];
     expect(parseEpub(buildEpub3(chapters)).chapters.map((c) => c.title)).toEqual(['Chapter 1']);
+  });
+});
+
+// ─── KAN-437 ─────────────────────────────────────────────────────────────────
+// The upload reads the book's own title/author so the catalog isn't named after
+// the file. Anything missing comes back null, never 'Untitled', so the caller can
+// keep its filename default.
+
+describe('readEpubMetadata (KAN-437)', () => {
+  it('returns dc:title and the first dc:creator', () => {
+    expect(readEpubMetadata(buildEpub2(REPRO))).toEqual({ title: 'My Great Book', author: 'A. Writer' });
+  });
+
+  it('keeps a numeric title as a string (KAN-400)', () => {
+    expect(readEpubMetadata(buildEpub3(REPRO, { metadata: '<dc:title id="t">1984</dc:title>' })))
+      .toEqual({ title: '1984', author: null });
+  });
+
+  it('returns nulls for an EPUB with no title or a blank one', () => {
+    expect(readEpubMetadata(buildEpub2(REPRO, { metadata: '<dc:language>en</dc:language>' })))
+      .toEqual({ title: null, author: null });
+    expect(readEpubMetadata(buildEpub2(REPRO, { metadata: '<dc:title>   </dc:title>' })).title).toBeNull();
+  });
+
+  it('returns nulls instead of throwing for a file that is not an EPUB', () => {
+    expect(readEpubMetadata(Buffer.from('PK not really a zip'))).toEqual({ title: null, author: null });
+    const noContainer = new AdmZip();
+    noContainer.addFile('mimetype', Buffer.from('application/epub+zip'));
+    expect(readEpubMetadata(noContainer.toBuffer())).toEqual({ title: null, author: null });
+  });
+
+  it('leaves parseEpub falling back to Untitled', () => {
+    expect(parseEpub(buildEpub2(REPRO, { metadata: '<dc:language>en</dc:language>' })).title).toBe('Untitled');
   });
 });

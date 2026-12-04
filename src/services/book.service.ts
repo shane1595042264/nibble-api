@@ -176,6 +176,8 @@ export const bookService = {
     author?: string,
     mode: string = 'full',
     format: 'pdf' | 'epub' = 'pdf',
+    /** title/author were read from the file itself (EPUB dc:title), so they outrank a Google guess */
+    titleFromFile = false,
   ) {
     // 1. Check if catalog entry exists for this hash
     let catalogEntry = await bookRepository.findCatalogByHash(fileHash);
@@ -200,8 +202,8 @@ export const bookService = {
 
       // 3. Create catalog entry
       catalogEntry = await bookRepository.createCatalog({
-        title: metadata?.title ?? title,
-        author: metadata?.author ?? author,
+        title: titleFromFile ? title : (metadata?.title ?? title),
+        author: (titleFromFile && author) || (metadata?.author ?? author),
         description: metadata?.description,
         coverUrl: metadata?.coverUrl,
         isbn: metadata?.isbn,
