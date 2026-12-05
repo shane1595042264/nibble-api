@@ -56,11 +56,21 @@ describe('syncService.sync — a section echoed at the server timestamp', () => 
     expect(db.sections.update).not.toHaveBeenCalled();
   });
 
-  it('still takes a higher scrollProgress (max-wins)', async () => {
-    await push([sectionPush({ scrollProgress: 0.8 })]);
+  it('writes nothing for an older client row that is ahead on scrollProgress (KAN-439)', async () => {
+    await push([sectionPush({ updatedAt: OLDER, scrollProgress: 0.8 })]);
+
+    expect(db.sections.update).not.toHaveBeenCalled();
+    expect(db.sections.rows.get(SECTION)!.scrollProgress).toBe(Math.fround(0.3));
+  });
+
+  it('takes a lower scrollProgress from a newer client (KAN-439)', async () => {
+    const section = db.sections.rows.get(SECTION)!;
+    section.scrollProgress = Math.fround(0.8);
+
+    await push([sectionPush({ updatedAt: '2026-09-02T00:00:00.000Z', scrollProgress: 0.1 })]);
 
     expect(db.sections.update).toHaveBeenCalledTimes(1);
-    expect(db.sections.rows.get(SECTION)!.scrollProgress).toBe(0.8);
+    expect(section.scrollProgress).toBe(0.1);
   });
 
   it('still takes isRead=true from an older client (true-wins)', async () => {

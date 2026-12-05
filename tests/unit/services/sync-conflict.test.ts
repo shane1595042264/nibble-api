@@ -109,9 +109,35 @@ describe('resolveConflict — isRead', () => {
 });
 
 describe('resolveConflict — scrollProgress', () => {
-  it('keeps max-wins on the client-newer path', () => {
+  it('lets a newer client lower it after scrolling back up (KAN-439)', () => {
     const merged = resolveConflict(
-      clientSection({ scrollProgress: 0.2 }),
+      clientSection({ scrollProgress: 0.1 }),
+      serverSection({ scrollProgress: 0.8 }),
+      true,
+    );
+
+    expect(merged.scrollProgress).toBe(0.1);
+  });
+
+  it('keeps the server value when the server row is newer', () => {
+    const lower = resolveConflict(
+      clientSection({ scrollProgress: 0.1 }),
+      serverSection({ scrollProgress: 0.8 }),
+      false,
+    );
+    const higher = resolveConflict(
+      clientSection({ scrollProgress: 0.9 }),
+      serverSection({ scrollProgress: 0.8 }),
+      false,
+    );
+
+    expect(lower.scrollProgress).toBe(0.8);
+    expect(higher.scrollProgress).toBe(0.8);
+  });
+
+  it('keeps the server value when a newer client row omits it', () => {
+    const merged = resolveConflict(
+      clientSection({ scrollProgress: undefined }),
       serverSection({ scrollProgress: 0.8 }),
       true,
     );
@@ -120,12 +146,18 @@ describe('resolveConflict — scrollProgress', () => {
   });
 
   it('clamps out-of-range historical rows into [0, 1]', () => {
-    const merged = resolveConflict(
+    const client = resolveConflict(
       clientSection({ scrollProgress: 42 }),
       serverSection({ scrollProgress: -3 }),
       true,
     );
+    const server = resolveConflict(
+      clientSection({ scrollProgress: 42 }),
+      serverSection({ scrollProgress: -3 }),
+      false,
+    );
 
-    expect(merged.scrollProgress).toBe(1);
+    expect(client.scrollProgress).toBe(1);
+    expect(server.scrollProgress).toBe(0);
   });
 });

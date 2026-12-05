@@ -128,7 +128,7 @@ function pickFields(entity: Record<string, unknown>, fields: readonly string[]):
  * Resolve reading-progress conflicts for sections.
  * - isRead: the strictly-newer client wins (last-write-wins), so an explicit
  *   un-read propagates. Otherwise true wins over false.
- * - Higher scrollProgress always wins.
+ * - scrollProgress: the strictly-newer client wins, so scrolling back up sticks.
  * Returns a merged partial that should be applied on top of the winning entity.
  */
 export function resolveConflict(
@@ -168,12 +168,17 @@ export function resolveConflict(
     }
   }
 
-  // scrollProgress: higher value wins, clamped to [0, 1] to self-heal any
-  // historical out-of-range rows that predate the sync route's Zod guard.
+  // scrollProgress is the reader's last position, not the furthest reached: the
+  // reader lowers it when you scroll back up. Max-wins raised that straight back
+  // on the next sync, so a reopened section landed past what you were re-reading
+  // (KAN-439). Same rule as isRead: a strictly-newer client wins, otherwise the
+  // server row stands. Clamped to [0, 1] to self-heal any historical
+  // out-of-range rows that predate the sync route's Zod guard.
   const clamp = (v: number) => (Number.isFinite(v) ? Math.min(1, Math.max(0, v)) : 0);
-  const clientScroll = clamp(Number(clientEntity.scrollProgress ?? 0));
   const serverScroll = clamp(Number(serverEntity.scrollProgress ?? 0));
-  merged.scrollProgress = Math.max(clientScroll, serverScroll);
+  merged.scrollProgress = clientIsNewer && clientEntity.scrollProgress != null
+    ? clamp(Number(clientEntity.scrollProgress))
+    : serverScroll;
 
   return coerceDates(merged);
 }
@@ -426,7 +431,7 @@ export const syncService = {
           if (clientTime > serverTime) {
             // Client wins on general fields, but merge reading progress.
             // progressMerge stays spread AFTER data: on this path it echoes the
-            // client's own isRead/readAt, and scrollProgress max-wins must land last.
+            // client's own isRead/readAt/scrollProgress, and the clamp must land last.
             // Strip bookId / chapterId to prevent reparenting.
             const { id, bookId, chapterId, createdAt, updatedAt, ...data } = coerced;
             if (clientSection.deletedAt) {
