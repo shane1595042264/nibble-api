@@ -297,8 +297,7 @@ async function orchestratePdfPipeline(jobId: string, fileHash: string, bookId: s
           await sectionRepository.update(section.id, { extractedText: sectionText });
         }
 
-        const progress = Math.round(20 + ((i + 1) / totalSections) * 60);
-        await advance(jobId, progress, 'text_extraction');
+        await advance(jobId, textExtractionProgress(i + 1, totalSections), 'text_extraction');
 
         if ((i + 1) % 5 === 0 || i === totalSections - 1) {
           await processingLogRepository.append(
@@ -315,7 +314,7 @@ async function orchestratePdfPipeline(jobId: string, fileHash: string, bookId: s
       } else {
       const { mathpixService } = await import('./mathpix.service.js');
       if (mathpixService.isConfigured()) {
-        await advance(jobId, 75, 'mathpix');
+        await advance(jobId, MATHPIX_START_PROGRESS, 'mathpix');
 
         try {
           // Cherry-pick: only send pages that likely contain tables or formulas
@@ -386,7 +385,7 @@ async function orchestratePdfPipeline(jobId: string, fileHash: string, bookId: s
               }
 
               // Progress: 75-80% range
-              const progress = Math.round(75 + ((i + batch.length) / sortedPages.length) * 5);
+              const progress = Math.round(MATHPIX_START_PROGRESS + ((i + batch.length) / sortedPages.length) * 5);
               await advance(jobId, progress, 'mathpix');
             }
 
@@ -791,6 +790,18 @@ function walkOutlineTree(
       flush();
     }
   }
+}
+
+/** Where the Mathpix stage's 75-80% band starts. */
+const MATHPIX_START_PROGRESS = 75;
+
+/**
+ * Text extraction's progress after `done` of `total` sections: 20% climbing to
+ * the Mathpix start. It used to climb to 80, so a full-mode run read
+ * 80 -> 75 -> 80 when Mathpix began and looked like it had restarted (KAN-442).
+ */
+export function textExtractionProgress(done: number, total: number): number {
+  return Math.round(20 + (done / total) * (MATHPIX_START_PROGRESS - 20));
 }
 
 /**

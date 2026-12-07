@@ -90,6 +90,7 @@ import {
   mapPageMarkdownToSections,
   markBookErrored,
   processingService,
+  textExtractionProgress,
 } from '../../../src/services/processing.service.js';
 
 describe('markBookErrored (KAN-243)', () => {
@@ -642,5 +643,23 @@ describe('mapPageMarkdownToSections - partial Mathpix coverage (KAN-413)', () =>
     const { updates, partialCount } = mapPageMarkdownToSections(sections, new Map([[10, 'p10'], [11, ''], [12, 'p12']]));
     expect(updates).toEqual([{ sectionId: 'S', richContent: 'p10\n\np12' }]);
     expect(partialCount).toBe(0);
+  });
+});
+
+describe('textExtractionProgress - progress never drops into Mathpix (KAN-442)', () => {
+  it('tops out at 75, where the Mathpix stage starts', () => {
+    expect(textExtractionProgress(1, 1)).toBe(75);
+    expect(textExtractionProgress(40, 40)).toBe(75);
+  });
+
+  it('climbs from just above 20 without ever going down', () => {
+    for (const total of [1, 3, 7, 40, 400]) {
+      let prev = 20;
+      for (let done = 1; done <= total; done++) {
+        const pct = textExtractionProgress(done, total);
+        expect(pct).toBeGreaterThanOrEqual(prev);
+        prev = pct;
+      }
+    }
   });
 });
