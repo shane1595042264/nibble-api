@@ -107,6 +107,30 @@ describe('syncService.sync — a book pushed in bookToSync shape (no catalogId)'
     expect(db.books.rows.get(BOOK)?.lastAccessedSectionId).toBeNull();
   });
 
+  // KAN-443: WordByWord only sends the field groups that device changed. A field
+  // left out of a newer push must keep its server value, not be nulled.
+  it('keeps the server title when a newer reading-only push leaves customTitle out', async () => {
+    await push({ books: [bookPush()] as any });
+    const { customTitle: _t, ...readingOnly } = bookPush({
+      lastAccessedScrollProgress: 0.9, updatedAt: '2099-01-01T00:00:00.000Z', // past the mock's stamp-on-write
+    });
+    const res = await push({ books: [readingOnly] as any });
+
+    expect(res.failedEntities.books).toEqual([]);
+    expect(db.books.rows.get(BOOK)).toMatchObject({ customTitle: 'Renamed on laptop', lastAccessedScrollProgress: 0.9 });
+  });
+
+  it('keeps the server reading position when a newer rename-only push leaves it out', async () => {
+    const res = await push({ books: [{ id: BOOK, customTitle: 'Renamed on phone', updatedAt: NEWER }] as any });
+
+    expect(res.failedEntities.books).toEqual([]);
+    expect(db.books.rows.get(BOOK)).toMatchObject({
+      customTitle: 'Renamed on phone',
+      lastAccessedSectionId: OLD_SECTION,
+      lastAccessedScrollProgress: 0.1,
+    });
+  });
+
   it('leaves the row alone when the client copy is not newer', async () => {
     await push({ books: [bookPush({ updatedAt: SERVER_TIME.toISOString() })] as any });
 
