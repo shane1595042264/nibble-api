@@ -91,6 +91,37 @@ function startPipelineAsync(jobId: string, fileHash: string, bookId: string, mod
   }, 0);
 }
 
+/**
+ * Create the processing job for a book that has no live structure yet and start
+ * its pipeline, or adopt the caller's own in-flight job for the file instead.
+ * A foreign active job throws 409 (resolveOwnActiveJob).
+ */
+async function startJobForBook(fileHash: string, userId: string, bookId: string, mode: string) {
+  const { jobId, shouldStartPipeline } = await createJobTx(async (tx) => {
+    const activeJob = await resolveOwnActiveJob(fileHash, userId, tx);
+
+    if (activeJob) {
+      return { jobId: activeJob.id, shouldStartPipeline: false };
+    }
+
+    const [job] = await tx.insert(processingJobs).values({
+      fileHash,
+      userId,
+      bookId,
+      status: 'pending',
+    }).returning();
+    await processingLogRepository.recordMode(job.id, mode, tx);
+
+    await bookRepository.update(bookId, { processingStatus: 'processing' });
+    return { jobId: job.id, shouldStartPipeline: true };
+  });
+
+  if (shouldStartPipeline && jobId) {
+    startPipelineAsync(jobId, fileHash, bookId, mode);
+  }
+  return jobId;
+}
+
 export const bookService = {
   async listBooks(userId: string) {
     return bookRepository.findByUserId(userId);
@@ -309,28 +340,7 @@ export const bookService = {
         throw Errors.processingFailed('Failed to restore previously deleted book during re-upload');
       }
 
-      const { jobId, shouldStartPipeline } = await createJobTx(async (tx) => {
-        const activeJob = await resolveOwnActiveJob(fileHash, userId, tx);
-
-        if (activeJob) {
-          return { jobId: activeJob.id, shouldStartPipeline: false };
-        }
-
-        const [job] = await tx.insert(processingJobs).values({
-          fileHash,
-          userId,
-          bookId: deleted.id,
-          status: 'pending',
-        }).returning();
-        await processingLogRepository.recordMode(job.id, mode, tx);
-
-        await bookRepository.update(deleted.id, { processingStatus: 'processing' });
-        return { jobId: job.id, shouldStartPipeline: true };
-      });
-
-      if (shouldStartPipeline && jobId) {
-        startPipelineAsync(jobId, fileHash, deleted.id, mode);
-      }
+      const jobId = await startJobForBook(fileHash, userId, deleted.id, mode);
 
       return { book: restoredBook, catalogEntry, jobId, isNew: false };
     }
@@ -349,29 +359,63 @@ export const bookService = {
     }
 
     // Atomically create processing job for the new book
-    const { jobId, shouldStartPipeline } = await createJobTx(async (tx) => {
-      const activeJob = await resolveOwnActiveJob(fileHash, userId, tx);
-
-      if (activeJob) {
-        return { jobId: activeJob.id, shouldStartPipeline: false };
-      }
-
-      const [job] = await tx.insert(processingJobs).values({
-        fileHash,
-        userId,
-        bookId: book.id,
-        status: 'pending',
-      }).returning();
-      await processingLogRepository.recordMode(job.id, mode, tx);
-
-      await bookRepository.update(book.id, { processingStatus: 'processing' });
-      return { jobId: job.id, shouldStartPipeline: true };
-    });
-
-    if (shouldStartPipeline && jobId) {
-      startPipelineAsync(jobId, fileHash, book.id, mode);
-    }
+    const jobId = await startJobForBook(fileHash, userId, book.id, mode);
 
     return { book, catalogEntry, jobId, isNew: true };
+  },
+
+  /**
+   * Put a catalog book on the user's shelf (admin marketplace). The catalog's
+   * file is already in R2, so this builds the structure the same way an upload
+   * of that file would: it starts a processing job rather than writing a
+   * 'complete' book with no chapters, which could never be read or processed
+   * (KAN-444).
+   */
+  async addCatalogToShelf(userId: string, catalogId: string, mode: string = 'full') {
+    const catalog = await bookRepository.findCatalogById(catalogId);
+    if (!catalog) throw Errors.notFound('Catalog entry');
+
+    const existing = await bookRepository.findByUserIdAndCatalogId(userId, catalogId);
+    if (existing) return { book: existing, alreadyExists: true as const };
+
+    // Refuse before mutating anything, as handleUpload does (KAN-322): a 409
+    // from inside the job transaction would leave a restored or new book behind
+    // with no job.
+    await resolveOwnActiveJob(catalog.fileHash, userId);
+
+    // A delete is a soft delete, and idx_books_user_catalog covers soft-deleted
+    // rows too, so the (user, catalog) slot is still occupied after a delete —
+    // inserting here would raise 23505. Restore the tombstoned row instead.
+    //
+    // The old chapters/sections stay soft-deleted: those tombstones have already
+    // synced to the user's other devices, and the pipeline only reads and
+    // inserts live rows, so the new run builds a fresh structure beside them.
+    const deleted = await bookRepository.findDeletedByUserIdAndCatalogId(userId, catalogId);
+    if (deleted) {
+      const restored = await bookRepository.restore(deleted.id, { processingStatus: 'pending' });
+      // restore() is genuinely nullable — the UPDATE ... returning() yields no row
+      // if the target vanished between the find and the update. Fail loud rather
+      // than shipping { book: null } to a client that dereferences book.id.
+      if (!restored) throw Errors.conflict('Book was removed while it was being restored');
+      // No userCount bump: this user was already counted when they first added it.
+      const jobId = await startJobForBook(catalog.fileHash, userId, restored.id, mode);
+      return { book: restored, jobId, alreadyExists: false as const, restored: true };
+    }
+
+    let book;
+    try {
+      book = await bookRepository.create({ userId, catalogId, processingStatus: 'pending' });
+    } catch (err) {
+      // Lost a race: a concurrent request inserted the row between our lookups
+      // and this insert. Re-read and answer idempotently instead of 500ing.
+      if (!isUniqueViolation(err)) throw err;
+      const raced = await bookRepository.findByUserIdAndCatalogId(userId, catalogId);
+      if (raced) return { book: raced, alreadyExists: true as const };
+      throw Errors.conflict('This book is already on your shelf');
+    }
+
+    await bookRepository.incrementCatalogUserCount(catalogId);
+    const jobId = await startJobForBook(catalog.fileHash, userId, book.id, mode);
+    return { book, jobId, alreadyExists: false as const, isNew: true };
   },
 };
